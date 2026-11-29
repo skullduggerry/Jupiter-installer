@@ -16,7 +16,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ..common import log, output, run, succeeds
+from .. import questions
+from ..common import log, output, run, succeeds, write_as_root
 from .common import install, packages, skip, skipped
 
 PARU = "https://aur.archlinux.org/paru.git"
@@ -44,15 +45,15 @@ LOCAL_NETWORKS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fe80::/10"]
 
 def main() -> None:
     """Install the official packages, then the AUR ones through paru."""
-    aur = packages("aur.txt")
+    official, aur = packages("pacman.txt"), packages("aur.txt")
     build_tools = ["base-devel", "git"] if aur else []
     _look()
     run("sudo", "pacman", "-Syu", "--noconfirm")
-    _multilib(packages("pacman.txt"))
-    lib32 = _lib32_drivers(packages("pacman.txt"))
+    _multilib(official)
+    lib32 = _lib32_drivers(official)
     pacman = ["sudo", "pacman", "-S", "--needed", "--noconfirm"]
-    install(pacman, [*build_tools, *lib32, *packages("pacman.txt")])
-    _open_kdeconnect()
+    install(pacman, [*build_tools, *lib32, *official])
+    _open_kdeconnect(official)
     if aur and not (shutil.which("paru") or _build_paru()):
         skip(["paru", *aur])
         return
@@ -113,11 +114,7 @@ def _with_look(text: str) -> str:
 
 
 def _write_pacman_conf(text: str) -> None:
-    with tempfile.NamedTemporaryFile("w", suffix=".conf") as new:
-        new.write(text)
-        new.flush()
-        # -b keeps the old one as pacman.conf~.
-        run("sudo", "install", "-b", "-m", "0644", new.name, PACMAN_CONF)
+    write_as_root(PACMAN_CONF, text, "0644")
 
 
 def _lib32_drivers(names: list[str]) -> list[str]:
@@ -137,9 +134,9 @@ def _lib32_drivers(names: list[str]) -> list[str]:
     return [lib32 for name, lib32 in LIB32.items() if name in installed]
 
 
-def _open_kdeconnect() -> None:
+def _open_kdeconnect(official: list[str]) -> None:
     """Let KDE Connect through ufw, by the profile its package ships."""
-    if "kdeconnect" not in packages("pacman.txt") or "kdeconnect" in skipped:
+    if "kdeconnect" not in official or "kdeconnect" in skipped:
         return
     if not shutil.which("ufw"):
         return
@@ -156,5 +153,6 @@ def _build_paru() -> bool:
         # The one PKGBUILD paru cannot show for review itself.
         log("paru's PKGBUILD, from the AUR:")
         print((Path(build) / "PKGBUILD").read_text(), flush=True)
-        answer = input("Build and install paru from it? [y/N] ")
-        return answer.strip().lower() == "y" and succeeds(*makepkg, cwd=build)
+        question = "Build and install paru from it? [y/N] "
+        build_it = questions.yes(question, default=False)
+        return build_it and succeeds(*makepkg, cwd=build)

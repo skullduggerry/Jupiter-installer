@@ -20,7 +20,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import tpm
+from . import questions, tpm
 from .common import log, warn
 
 PLAIN = """\
@@ -82,7 +82,7 @@ def main() -> None:
         "finger at the login screen does not give it. Store it unencrypted "
         "on the encrypted disk, keeping its secrets? [Y/n] "
     )
-    if input(question).strip().lower().startswith("n"):
+    if not questions.yes(question, default=True):
         return
     copy = login.with_name(f"login.keyring.{time.strftime('%Y%m%d-%H%M%S')}")
     shutil.copy2(login, copy)

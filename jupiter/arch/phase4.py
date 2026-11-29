@@ -13,11 +13,10 @@ passphrase at boot.
 
 import os
 import pwd
-import tempfile
 from pathlib import Path
 
 from .. import dotfiles, fingerprint, keyring, tpm
-from ..common import log, run
+from ..common import log, run, write_as_root
 
 ZSH = Path("/usr/bin/zsh")
 SUDO_PAM = Path("/etc/pam.d/sudo")
@@ -93,11 +92,7 @@ def _take_a_finger(stack: Path, vendor: Path | None) -> None:
     else:
         header = 1 if lines and lines[0].startswith("#%PAM") else 0
         lines.insert(header, FINGERPRINT)
-    with tempfile.NamedTemporaryFile("w", suffix=".pam") as new:
-        new.write("".join(lines))
-        new.flush()
-        # -b keeps the old one as stack~.
-        run("sudo", "install", "-b", "-m", "0644", new.name, stack)
+    write_as_root(stack, "".join(lines), "0644")
     log(f"{stack.name} takes a fingerprint too")
 
 

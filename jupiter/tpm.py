@@ -25,12 +25,11 @@ import os
 import re
 import struct
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from . import secureboot
-from .common import log, output, run, warn
+from .common import log, output, run, warn, write_as_root
 
 TPM = Path("/sys/class/tpm/tpm0")
 SYSTEMD_VENDOR = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
@@ -119,13 +118,13 @@ def _name_root(name: str) -> bool:
     new = ROOT_BY_UUID.sub(f"root=/dev/mapper/{name}", old)
     if new == old:
         return False
-    _install(CMDLINE, new, mode="0644")
+    write_as_root(CMDLINE, new, "0644")
     try:
         run("sudo", "mkinitcpio", "--allpresets")
     except subprocess.CalledProcessError:
         # The image would still name the UUID: the old line back, so a
         # rerun sees it and builds the image again.
-        _install(CMDLINE, old, mode="0644")
+        write_as_root(CMDLINE, old, "0644")
         raise
     log(
         f"The kernel image now names the root as /dev/mapper/{name}, not by "
@@ -137,7 +136,8 @@ def _name_root(name: str) -> bool:
 def missing(image: str = "") -> list[str]:
     """What the TPM binding still needs, as steps for the user; image names
     the signed kernel image a boot must start from (Arch's UKI unless
-    given)."""
+    given). In Setup Mode it also enrols the keys, which takes effect at the
+    next boot, so the step left is to reboot."""
     image = image or f"the signed kernel image ({secureboot.UKI})"
     firmware = secureboot.state()
     if firmware == "none":
@@ -261,13 +261,14 @@ def _fixate(name: str, device: str) -> bool:
         break
     else:
         return False
-    _install(CRYPTTAB, "".join(lines))
+    # Root's alone, as systemd's package ships it.
+    write_as_root(CRYPTTAB, "".join(lines), "0600")
     try:
         run("sudo", "mkinitcpio", "--allpresets")
     except subprocess.CalledProcessError:
         # The image would not have the new line: the old one back, so a
         # rerun sees it missing and builds the image again.
-        _install(CRYPTTAB, old)
+        write_as_root(CRYPTTAB, old, "0600")
         raise
     if not key:
         log(
@@ -329,11 +330,3 @@ def header_backup(device: str) -> None:
     run("sudo", "chown", f"{os.getuid()}:{os.getgid()}", path)
     path.chmod(0o400)
     log(f"Wrote {path}: copy it off this computer, then delete it here")
-
-
-def _install(path: Path, text: str, mode: str = "0600") -> None:
-    """Replace a root-owned file, keeping the old one as path~."""
-    with tempfile.NamedTemporaryFile("w", suffix=path.suffix) as new:
-        new.write(text)
-        new.flush()
-        run("sudo", "install", "-b", "-m", mode, new.name, path)

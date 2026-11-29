@@ -22,7 +22,6 @@ joined by the new system too.
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 from .. import disks, questions, secureboot
@@ -51,50 +50,21 @@ LOCALE = re.compile(r"[a-z]{2,3}_[A-Z]{2}(@[a-z]+)?\.UTF-8")
 
 def main() -> None:
     """Install NixOS on a disk of your choice and make it bootable."""
-    if not disks.EFI.is_dir():
-        raise SystemExit("Boot the ISO in UEFI mode to install.")
-    if disks.MNT.is_mount():
-        run("umount", "--recursive", disks.MNT)
+    disks.prepare()
+    asked = questions.ask_all("nixos", LOCALE.fullmatch)
+    encrypt, user, hostname = asked.encrypt, asked.user, asked.hostname
 
-    keymaps = questions.listed("localectl", "list-keymaps")
-    keymap = questions.ask("Keymap", "us", keymaps)
-    # The console's own, for the passwords below: as typed at boot. Not a
-    # console (over SSH, a serial line), characters arrive as they are.
-    subprocess.run(["loadkeys", keymap], check=False, capture_output=True)
-    firmware = secureboot.state(disks.EFI / "efivars")
-    if firmware == "none":
-        print(secureboot.NO_SECURE_BOOT_HELP)
-    elif firmware != "setup":
-        print(secureboot.SETUP_MODE_HELP)
-    devices = disks.close_leftovers(disks.devices())
-    disk = disks.choose_disk(devices)
-    encrypt = questions.yes(f"Encrypt {disk}? [Y/n] ", default=True)
-    passphrase = (
-        questions.new_password("the disk", "Passphrase") if encrypt else ""
-    )
-    data = disks.choose_data_disks(devices, disk) if encrypt else []
-    hostname = questions.ask("Hostname", "nixos", questions.HOSTNAME.fullmatch)
-    user = questions.ask("Username", "", questions.is_new_user)
-    passwords = {
-        user: questions.new_password(user),
-        "root": questions.new_password("root"),
-    }
-    zones = questions.listed("timedatectl", "list-timezones")
-    timezone = questions.ask("Time zone", "UTC", zones)
-    locale = questions.ask("Locale", "en_US.UTF-8", LOCALE.fullmatch)
-    if not questions.yes(f"Erase everything on {disk}? [y/N] ", default=False):
-        raise SystemExit("Nothing was changed.")
-
-    esp, root = disks.partition(disk)
-    luks = (
-        disks.encrypt(root, disks.ROOT_VOLUME, passphrase) if encrypt else None
-    )
-    if luks:
+    esp, root = disks.partition(asked.disk)
+    luks = None
+    if encrypt:
+        luks = disks.encrypt(root, disks.ROOT_VOLUME, asked.passphrase)
         root = f"/dev/mapper/{disks.ROOT_VOLUME}"
     filesystem = disks.make_system(esp, root, SUBVOLUMES)
     volumes = []
-    for volume in data:
-        data_luks, data_filesystem = disks.make_data_disk(volume, passphrase)
+    for volume in asked.data:
+        data_luks, data_filesystem = disks.make_data_disk(
+            volume, asked.passphrase
+        )
         volumes.append(
             {
                 "name": volume.name,
@@ -106,11 +76,11 @@ def main() -> None:
     settings = {
         "hostname": hostname,
         "user": user,
-        "timezone": timezone,
-        "country": questions.country(timezone, ZONE_TAB.read_text()),
-        "locale": locale,
-        "keymap": keymap,
-        "xkb": questions.keyboard(keymap, _kbd_model_map().read_text()),
+        "timezone": asked.timezone,
+        "country": questions.country(asked.timezone, ZONE_TAB.read_text()),
+        "locale": asked.locale,
+        "keymap": asked.keymap,
+        "xkb": questions.keyboard(asked.keymap, _kbd_model_map().read_text()),
         "esp": _uuid(esp),
         "root": {"luks": luks, "filesystem": filesystem},
         "data": volumes,
@@ -136,22 +106,14 @@ def main() -> None:
         "nixos-install", "--root", disks.MNT, "--no-root-passwd",
         "--no-channel-copy", "--flake", f"{copy}#{hostname}",
     )  # fmt: skip
-    logins = [f"{name}:{password}" for name, password in passwords.items()]
+    logins = [f"{name}:{secret}" for name, secret in asked.passwords.items()]
     _enter("chpasswd", data="\n".join(logins) + "\n")
     _enter("chown", "--recursive", f"{user}:", f"/home/{user}")
-    for volume in data:
-        _own(volume, user)
+    for volume in asked.data:
+        disks.mount_data(volume)
+        _enter("chown", f"{user}:", volume.mount)
     if encrypt:
-        _enroll_keys(firmware)
-
-
-def _own(volume: disks.DataDisk, user: str) -> None:
-    """Mount a data disk where it goes and give its top folder to the user."""
-    run(
-        "mount", "--mkdir", "-o", "compress=zstd",
-        f"/dev/mapper/{volume.name}", disks.MNT / volume.mount.lstrip("/"),
-    )  # fmt: skip
-    _enter("chown", f"{user}:", volume.mount)
+        _enroll_keys(asked.firmware)
 
 
 def _uuid(partition: str) -> str:

@@ -1,16 +1,20 @@
 """What both phase 1s ask from the live ISO, and what makes an answer valid.
 
 Arch's (jupiter/arch/phase1.py) and NixOS's (jupiter/nixos/phase1.py) ask
-the same questions in the same order; only their defaults differ. What an
-answer implies beyond itself (the X layout of a keymap, the country of a
-time zone) is worked out here too.
+the same questions in the same order (ask_all); only the hostname's default
+and what makes a locale valid differ. What an answer implies beyond itself
+(the X layout of a keymap, the country of a time zone) is worked out here
+too.
 """
 
 import getpass
 import pwd
 import re
+import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 
+from . import disks, secureboot
 from .common import output
 
 HOSTNAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -21,6 +25,58 @@ RESERVED = {"greeter"}
 # kbd-model-map's columns after the keymap: NixOS's settings.json names
 # them so, Arch's vconsole.conf as XKBLAYOUT and so on.
 XKB = ("layout", "model", "variant", "options")
+
+
+@dataclass(frozen=True)
+class Answers:
+    """What phase 1 asked, and the firmware's Secure Boot state it told."""
+
+    keymap: str
+    firmware: str  # secureboot.state(): whether keys can be enrolled now
+    disk: str
+    encrypt: bool
+    passphrase: str  # the disk's; empty unencrypted
+    data: list[disks.DataDisk]
+    hostname: str
+    user: str
+    passwords: dict[str, str]  # the user's and root's
+    timezone: str
+    locale: str
+
+
+def ask_all(hostname: str, is_locale: Callable[[str], object]) -> Answers:
+    """Phase 1's questions, the erasing confirmed last (SystemExit if not).
+
+    The keymap is asked first and loaded at once, so the passphrase and the
+    passwords are typed in the layout they will be asked in at boot.
+    """
+    keymap = ask("Keymap", "us", listed("localectl", "list-keymaps"))
+    # The console's own, for the passwords below: as typed at boot. Not a
+    # console (over SSH, a serial line), characters arrive as they are.
+    subprocess.run(["loadkeys", keymap], check=False, capture_output=True)
+    firmware = secureboot.state(disks.EFI / "efivars")
+    if firmware == "none":
+        print(secureboot.NO_SECURE_BOOT_HELP)
+    elif firmware != "setup":
+        print(secureboot.SETUP_MODE_HELP)
+    found = disks.close_leftovers(disks.devices())
+    disk = disks.choose_disk(found)
+    encrypt = yes(f"Encrypt {disk}? [Y/n] ", default=True)
+    passphrase = new_password("the disk", "Passphrase") if encrypt else ""
+    data = disks.choose_data_disks(found, disk) if encrypt else []
+    hostname = ask("Hostname", hostname, HOSTNAME.fullmatch)
+    user = ask("Username", "", is_new_user)
+    passwords = {user: new_password(user), "root": new_password("root")}
+    zones = listed("timedatectl", "list-timezones")
+    timezone = ask("Time zone", "UTC", zones)
+    locale = ask("Locale", "en_US.UTF-8", is_locale)
+    if not yes(f"Erase everything on {disk}? [y/N] ", default=False):
+        raise SystemExit("Nothing was changed.")
+    return Answers(
+        keymap=keymap, firmware=firmware, disk=disk, encrypt=encrypt,
+        passphrase=passphrase, data=data, hostname=hostname, user=user,
+        passwords=passwords, timezone=timezone, locale=locale,
+    )  # fmt: skip
 
 
 def ask(question: str, default: str, valid: Callable[[str], object]) -> str:

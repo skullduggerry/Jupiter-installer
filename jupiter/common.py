@@ -1,6 +1,7 @@
 """What every phase, on either system, uses: running commands and logging."""
 
 import subprocess
+import tempfile
 from pathlib import Path
 
 INSTALLER_DIR = Path(__file__).resolve().parent.parent
@@ -38,6 +39,15 @@ def output(*command: str | Path) -> str:
     return subprocess.run(
         command, capture_output=True, text=True, check=True
     ).stdout
+
+
+def write_as_root(path: Path, text: str, mode: str) -> None:
+    """Replace a file only root may write, through sudo, keeping the old one
+    as path~ (install -b)."""
+    with tempfile.NamedTemporaryFile("w") as new:
+        new.write(text)
+        new.flush()
+        run("sudo", "install", "-b", "-m", mode, new.name, path)
 
 
 def graphics_cards(root: Path = Path("/")) -> list[tuple[str, bool]]:

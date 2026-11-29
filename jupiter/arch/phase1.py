@@ -15,7 +15,6 @@ through NetworkManager.
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 from .. import disks, questions, secureboot
@@ -94,58 +93,26 @@ def main() -> None:
     """Install Arch Linux on a disk of your choice and make it bootable."""
     if not LIVE:
         raise SystemExit("Phase 1 runs from the Arch Linux live ISO.")
-    if not disks.EFI.is_dir():
-        raise SystemExit("Boot the live ISO in UEFI mode to install.")
-    if disks.MNT.is_mount():
-        run("umount", "--recursive", disks.MNT)
+    disks.prepare()
+    asked = questions.ask_all("archlinux", _is_locale)
+    encrypt = asked.encrypt
 
-    keymaps = questions.listed("localectl", "list-keymaps")
-    keymap = questions.ask("Keymap", "us", keymaps)
-    # The console's own, for the passwords below: as typed at boot. Not a
-    # console (over SSH, a serial line), characters arrive as they are.
-    subprocess.run(["loadkeys", keymap], check=False, capture_output=True)
-    firmware = secureboot.state(disks.EFI / "efivars")
-    if firmware == "none":
-        print(secureboot.NO_SECURE_BOOT_HELP)
-    elif firmware != "setup":
-        print(secureboot.SETUP_MODE_HELP)
-    devices = disks.close_leftovers(disks.devices())
-    disk = disks.choose_disk(devices)
-    encrypt = questions.yes(f"Encrypt {disk}? [Y/n] ", default=True)
-    passphrase = (
-        questions.new_password("the disk", "Passphrase") if encrypt else ""
-    )
-    data = disks.choose_data_disks(devices, disk) if encrypt else []
-    hostname = questions.ask(
-        "Hostname", "archlinux", questions.HOSTNAME.fullmatch
-    )
-    user = questions.ask("Username", "", questions.is_new_user)
-    passwords = {
-        user: questions.new_password(user),
-        "root": questions.new_password("root"),
-    }
-    zones = questions.listed("timedatectl", "list-timezones")
-    timezone = questions.ask("Time zone", "UTC", zones)
-    locale = questions.ask("Locale", "en_US.UTF-8", _is_locale)
-    if not questions.yes(f"Erase everything on {disk}? [y/N] ", default=False):
-        raise SystemExit("Nothing was changed.")
-
-    esp, root = disks.partition(disk)
+    esp, root = disks.partition(asked.disk)
     crypttab = ""
     if encrypt:
-        luks = disks.encrypt(root, disks.ROOT_VOLUME, passphrase)
+        luks = disks.encrypt(root, disks.ROOT_VOLUME, asked.passphrase)
         root = f"/dev/mapper/{disks.ROOT_VOLUME}"
         # Its volume key measured into PCR 15 when it opens, which the TPM
         # binding (phase 4) relies on.
         options = "discard,x-initrd.attach,tpm2-measure-pcr=yes"
         crypttab = f"{disks.ROOT_VOLUME} UUID={luks} none {options}\n"
     disks.make_system(esp, root, SUBVOLUMES)
-    _write_settings(hostname, timezone, locale, keymap, encrypt)
+    _write_settings(asked)
     if encrypt:
         _write_kernel_image_settings()
     mounts = ""
-    for volume in data:
-        luks, filesystem = disks.make_data_disk(volume, passphrase)
+    for volume in asked.data:
+        luks, filesystem = disks.make_data_disk(volume, asked.passphrase)
         key = Path("/", disks.KEYS, f"{volume.name}.key")
         # A missing data disk is waited for 10 s, not systemd's 90, and never
         # holds up the boot (nofail): data disks are internal, there or not.
@@ -166,40 +133,26 @@ def main() -> None:
     if encrypt:
         # After pacstrap: systemd's package ships an empty one.
         (disks.MNT / "etc/crypttab").write_text(crypttab)
-    _configure(user, passwords, locale)
+    _configure(asked.user, asked.passwords, asked.locale)
     _carry_wifi()
-    for volume in data:
-        _own(volume, user)
+    for volume in asked.data:
+        disks.mount_data(volume)
+        _chroot("chown", f"{asked.user}:", volume.mount)
     if encrypt:
-        _sign_boot(firmware)
+        _sign_boot(asked.firmware)
     _install_boot_loader(entry=not encrypt)
     if encrypt:
         # The image pacstrap built had no crypttab to open the root by, and
         # no keys to be signed with.
         _chroot("mkinitcpio", "--allpresets")
-    _copy_installer(user)
+    _copy_installer(asked.user)
 
 
 def _is_locale(name: str) -> bool:
     return f"\n#{name} UTF-8" in LOCALE_GEN.read_text()
 
 
-def _own(volume: disks.DataDisk, user: str) -> None:
-    """Mount a data disk where it goes and give its top folder to the user."""
-    run(
-        "mount",
-        "--mkdir",
-        "-o",
-        "compress=zstd",
-        f"/dev/mapper/{volume.name}",
-        disks.MNT / volume.mount.lstrip("/"),
-    )
-    _chroot("chown", f"{user}:", volume.mount)
-
-
-def _write_settings(
-    hostname: str, timezone: str, locale: str, keymap: str, encrypt: bool
-) -> None:
+def _write_settings(asked: questions.Answers) -> None:
     """Write the settings no package owns.
 
     They go in before pacstrap, so the initramfs it builds has these hooks.
@@ -207,16 +160,17 @@ def _write_settings(
     etc = disks.MNT / "etc"
     (etc / "systemd").mkdir(parents=True)
     (etc / "mkinitcpio.conf.d").mkdir()
-    hooks = ENCRYPTED_HOOKS if encrypt else HOOKS
+    hooks = ENCRYPTED_HOOKS if asked.encrypt else HOOKS
     (etc / "mkinitcpio.conf.d/jupiter.conf").write_text(f"HOOKS=({hooks})\n")
-    (etc / "hostname").write_text(f"{hostname}\n")
-    (etc / "locale.conf").write_text(f"LANG={locale}\n")
+    (etc / "hostname").write_text(f"{asked.hostname}\n")
+    (etc / "locale.conf").write_text(f"LANG={asked.locale}\n")
     # As localectl set-keymap writes them, beside KEYMAP.
-    xkb = questions.keyboard(keymap, KBD_MODEL_MAP.read_text())
+    xkb = questions.keyboard(asked.keymap, KBD_MODEL_MAP.read_text())
     lines = [f"XKB{key.upper()}={value}\n" for key, value in xkb.items()]
-    (etc / "vconsole.conf").write_text("".join([f"KEYMAP={keymap}\n", *lines]))
+    keymap = f"KEYMAP={asked.keymap}\n"
+    (etc / "vconsole.conf").write_text("".join([keymap, *lines]))
     (etc / "systemd/zram-generator.conf").write_text("[zram0]\n")
-    (etc / "localtime").symlink_to(f"/usr/share/zoneinfo/{timezone}")
+    (etc / "localtime").symlink_to(f"/usr/share/zoneinfo/{asked.timezone}")
 
 
 def drivers(root: Path = Path("/")) -> set[str]:

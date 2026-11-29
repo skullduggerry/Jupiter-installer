@@ -23,8 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import questions
 from .common import output, run
-from .questions import ask, yes
 
 MNT = Path("/mnt")
 # The disks this live session erased, so a rerun after a failure can erase
@@ -58,6 +58,23 @@ class DataDisk:
         return self.mount.strip("/").replace("/", "-")
 
 
+def prepare() -> None:
+    """Refuse a live ISO started without UEFI, which the layout boots by,
+    and unmount what an earlier attempt left at /mnt."""
+    if not EFI.is_dir():
+        raise SystemExit("Boot the live ISO in UEFI mode to install.")
+    if MNT.is_mount():
+        run("umount", "--recursive", MNT)
+
+
+def mount_data(volume: DataDisk) -> None:
+    """Mount an opened data disk where the new system has it, under /mnt."""
+    run(
+        "mount", "--mkdir", "-o", "compress=zstd",
+        f"/dev/mapper/{volume.name}", MNT / volume.mount.lstrip("/"),
+    )  # fmt: skip
+
+
 def devices() -> list[dict[str, Any]]:
     """lsblk's tree of block devices, sizes in bytes."""
     columns = "NAME,SIZE,MODEL,TYPE,MOUNTPOINTS,FSTYPE,PTTYPE"
@@ -77,7 +94,7 @@ def choose_disk(found: list[dict[str, Any]]) -> str:
     names = {disk["name"] for disk in disks}
     # More than one: no default, as Enter could pick another system's disk.
     default = disks[0]["name"] if len(disks) == 1 else ""
-    return ask("Disk", default, names.__contains__)
+    return questions.ask("Disk", default, names.__contains__)
 
 
 def describe(disk: dict[str, Any]) -> str:
@@ -110,13 +127,14 @@ def choose_data_disks(
             print(f"  {describe(disk)}: left alone ({what})")
             continue
         question = f"Erase and encrypt {describe(disk)} for data? [y/N] "
-        if not yes(question, default=False):
+        if not questions.yes(question, default=False):
             continue
         taken = {volume.mount for volume in chosen}
         number = len(chosen) + 1
         default = "/data" if number == 1 else f"/data{number}"
-        mount = ask("Mount it at", default, mount_point(taken))
-        if yes(f"Erase everything on {disk['name']}? [y/N] ", default=False):
+        mount = questions.ask("Mount it at", default, mount_point(taken))
+        erase = f"Erase everything on {disk['name']}? [y/N] "
+        if questions.yes(erase, default=False):
             chosen.append(DataDisk(disk["name"], mount))
     return chosen
 
@@ -159,14 +177,16 @@ def holds(device: dict[str, Any]) -> list[str]:
 
 def mount_point(taken: set[str]) -> Callable[[str], bool]:
     """Whether a path can take a data disk: a new folder, not the system's
-    and not another data disk's."""
+    and not another data disk's, nor one whose volume would have the same
+    name (/data/x and /data-x both open as data-x, and the second disk
+    erased would then fail to open)."""
+    names = {ROOT_VOLUME, *(DataDisk("", path).name for path in taken)}
 
     def valid(path: str) -> bool:
         return (
             bool(MOUNT_POINT.fullmatch(path))
             and path.split("/")[1] not in SYSTEM_FOLDERS
-            and path not in taken
-            and DataDisk("", path).name != ROOT_VOLUME
+            and DataDisk("", path).name not in names
         )
 
     return valid
@@ -191,13 +211,20 @@ def in_use(device: dict[str, Any]) -> bool:
 
 def partition(disk: str) -> tuple[str, str]:
     """GPT: the EFI system partition and the root. Returns their nodes."""
-    layout = f"label: gpt\nsize=1GiB, type=uefi\ntype={ROOT_TYPE}\n"
+    esp, root = _write_table(
+        disk, f"label: gpt\nsize=1GiB, type=uefi\ntype={ROOT_TYPE}\n"
+    )
+    return esp, root
+
+
+def _write_table(disk: str, layout: str) -> list[str]:
+    """Write an sfdisk layout over everything on a disk; its partitions'
+    nodes, once udev has made them."""
     wipe = ["--wipe", "always", "--wipe-partitions", "always"]
     run("sfdisk", *wipe, disk, data=layout)
     run("udevadm", "settle")
     table = json.loads(output("sfdisk", "--json", disk))["partitiontable"]
-    esp, root = (part["node"] for part in table["partitions"])
-    return esp, root
+    return [part["node"] for part in table["partitions"]]
 
 
 def encrypt(part: str, name: str, passphrase: str) -> str:
@@ -227,11 +254,7 @@ def make_data_disk(volume: DataDisk, passphrase: str) -> tuple[str, str]:
     own or the passphrase, and Btrfs. Returns the LUKS and Btrfs UUIDs."""
     with ERASED.open("a") as record:
         record.write(f"{volume.disk}\n")
-    wipe = ["--wipe", "always", "--wipe-partitions", "always"]
-    run("sfdisk", *wipe, volume.disk, data=f"label: gpt\ntype={DATA_TYPE}\n")
-    run("udevadm", "settle")
-    table = json.loads(output("sfdisk", "--json", volume.disk))
-    part = table["partitiontable"]["partitions"][0]["node"]
+    part = _write_table(volume.disk, f"label: gpt\ntype={DATA_TYPE}\n")[0]
     luks = encrypt(part, volume.name, passphrase)
     keys = MNT / KEYS
     # parents: NixOS's phase 1 erases data disks before nixos-install makes

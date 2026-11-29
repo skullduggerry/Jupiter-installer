@@ -102,11 +102,7 @@ in
       value = {
         device = "/dev/disk/by-uuid/${disk.filesystem}";
         fsType = "btrfs";
-        options = [
-          "compress=zstd"
-          "nofail"
-          "x-systemd.device-timeout=10s"
-        ];
+        options = [ "compress=zstd" ] ++ lib.splitString "," wait;
       };
     }) settings.data
   );

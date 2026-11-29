@@ -8,7 +8,7 @@ an installed system it goes through sudo.
 import os
 from pathlib import Path
 
-from .. import questions
+from .. import disks, questions
 from ..common import LIVE, run
 from .common import install, packages, skipped
 
@@ -50,9 +50,9 @@ def country(root: Path) -> str | None:
 
 def main() -> None:
     """Install arch/packages/core.txt and enable the services it needs."""
-    if LIVE and not Path("/mnt").is_mount():
+    if LIVE and not disks.MNT.is_mount():
         raise SystemExit("Run phase 1 first, or mount the new system at /mnt.")
-    target = ["arch-chroot", "-S", "/mnt"] if LIVE else ["sudo"]
+    target = ["arch-chroot", "-S", str(disks.MNT)] if LIVE else ["sudo"]
     run(*target, "pacman", "-Syu", "--noconfirm")
     pacman = [*target, "pacman", "-S", "--needed", "--noconfirm"]
     install(pacman, packages("core.txt"))
@@ -66,7 +66,7 @@ def main() -> None:
         run(*target, *write, data=USER_DIRS_DEFAULTS)
     # Wi-Fi drivers that do not set their country themselves use the
     # world's rules otherwise: lower power, narrower channels on 5 GHz.
-    code = country(Path("/mnt") if LIVE else Path("/"))
+    code = country(disks.MNT if LIVE else Path("/"))
     if code and "wireless-regdb" not in skipped:
         line = f'WIRELESS_REGDOM="{code}"'
         run(*target, "sed", "-i", f"s/^#{line}$/{line}/", REGDOM)

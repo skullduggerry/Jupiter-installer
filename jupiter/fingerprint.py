@@ -11,6 +11,7 @@ import pwd
 import shutil
 import subprocess
 
+from . import questions
 from .common import succeeds, warn
 
 QUESTION = (
@@ -34,7 +35,7 @@ def enroll() -> bool:
     if listed.returncode != 0 or "Device at" not in listed.stdout:
         return False
     if "no fingers enrolled" in listed.stdout:
-        answer = input(QUESTION)
-        if answer.strip().lower() != "n" and not succeeds("fprintd-enroll"):
+        enrol = questions.yes(QUESTION, default=True)
+        if enrol and not succeeds("fprintd-enroll"):
             warn("No fingerprint enrolled: run fprintd-enroll later")
     return True
