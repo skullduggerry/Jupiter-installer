@@ -8,7 +8,7 @@ building the image again, this records in hosts/<name>/settings.json that
 the volume has a TPM slot (tpm2-device=auto) and the hash of its volume key
 (fixate-volume-key), and rebuilds the system (phase 2). The signed image a
 boot must start from is lanzaboote's. Run again, it changes nothing while
-the binding still matches PCR 7.
+the binding still matches PCR 7 and the TPM.
 """
 
 import subprocess

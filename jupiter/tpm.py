@@ -14,11 +14,13 @@ ever mounted as the root: an install that named it by its file system's UUID
 is changed to. A recovery key is added once, and shown once.
 
 Run again (bootstrap.sh 4), it changes nothing while the binding still
-matches the TPM's PCR 7, and enrols again where a firmware or dbx update
-changed it. Where something is missing (no TPM, Secure Boot off, keys not
-enrolled), it says what, and the passphrase keeps unlocking the disk.
+matches the TPM's PCR 7 and the TPM itself, and enrols again where a
+firmware or dbx update changed PCR 7 or the TPM was reset (a new SRK).
+Where something is missing (no TPM, Secure Boot off, keys not enrolled),
+it says what, and the passphrase keeps unlocking the disk.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -201,18 +203,48 @@ def policy(pcr7: str) -> str:
     return hashlib.sha256(bytes(32) + command + selection + values).hexdigest()
 
 
+def srk() -> bytes | None:
+    """The TPM's storage root key, its TPM2B_PUBLIC as `systemd-analyze srk`
+    prints it, or None where the TPM has none stored."""
+    found = subprocess.run(
+        ("sudo", "systemd-analyze", "srk"), capture_output=True, check=False
+    )
+    if found.returncode != 0 or not found.stdout:
+        return None
+    return found.stdout
+
+
+def _sealed_to(token: dict[str, Any], key: bytes | None) -> bool:
+    """Whether a TPM slot was sealed to this SRK. systemd-cryptenroll records
+    the SRK (tpm2_srk) as the TPM's library serializes its handle, which ends
+    in the key's TPM2B_PUBLIC; a slot with none (systemd-cryptenroll before
+    255) is taken as sealed to it."""
+    recorded = token.get("tpm2_srk")
+    if recorded is None:
+        return True
+    return key is not None and key in base64.b64decode(recorded)
+
+
 def bind(device: str) -> bool:
     """A TPM slot for PCR 7 as it is now and PCR 15 zero; True if made."""
     pcr7 = (TPM / "pcr-sha256/7").read_text().strip().lower()
     wanted = policy(pcr7)
     tokens = _tokens(device, "systemd-tpm2")
-    if any(
-        token.get("tpm2-policy-hash") == wanted
-        and token.get("tpm2-pcrs") == [7, 15]
+    matching = [
+        token
         for token in tokens
-    ):
-        return False
-    if tokens:
+        if token.get("tpm2-policy-hash") == wanted
+        and token.get("tpm2-pcrs") == [7, 15]
+    ]
+    if matching:
+        # A TPM cleared or reset (from Windows, or switched off and on in
+        # the firmware's setup) has a new SRK: the slot is sealed to the
+        # old one, opens nothing, and PCR 7 need not have changed.
+        key = srk()
+        if any(_sealed_to(token, key) for token in matching):
+            return False
+        log("The TPM was reset since it was enrolled: enrolling it again")
+    elif tokens:
         log("PCR 7 changed since the TPM was enrolled: enrolling it again")
     log("Binding the disk to the TPM: type its passphrase or recovery key")
     # Nothing but PCRS: empty, these turn off what systemd-cryptenroll
